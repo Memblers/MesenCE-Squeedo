@@ -40,7 +40,7 @@ Future upgrade plans were to use PIC24, then PIC32MZ, but those designs also suf
 
 LLM-generated code is present in this project.  My additions are provided under MIT License.  Most of it is MiMo V2.5 Pro, V2.6 Pro.  It is largely slop-coded.
 
-PIC18 emulation is a performance pig.  For my PC at max speed, NES emulation gets about 1200FPS, Squeedo gets 120 FPS.  40Mhz PIC18 is roughly 5 times beefier than the 2A03, it seems like performance could be better.  PIC18 peripheral emulation attempts to be cycle-accurate, this may be part of it.
+PIC18 emulation is a performance pig.  For my PC at max speed, NES emulation gets about 1200FPS, Squeedo gets 240 FPS.  40Mhz PIC18 is roughly 5 times beefier than the 2A03.
 
 
 ## Compiling
