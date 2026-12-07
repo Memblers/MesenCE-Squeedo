@@ -29,8 +29,24 @@ namespace Pic18CrashDiag
 	// Set the dump file path (defaults to "pic18_crash_dump.txt" in the working dir).
 	void SetDumpPath(const char* path);
 
-	// Ring-buffer recorders. pc is the PIC word address, opcode the fetched word.
-	void RecordInstruction(uint32_t pc, uint16_t opcode);
+	// Ring-buffer recorder. pc is the PIC word address, opcode the fetched word.
+	// Defined here (header-inline) because it sits on the PIC interpreter's
+	// per-instruction hot path (~10-16M calls/s): a cross-TU call costs more than
+	// the two stores it performs. The ring lives in inline storage so the crash
+	// dumper (Pic18CrashDiag.cpp) reads the same variables.
+	struct InstrEntry { uint32_t pc; uint16_t opcode; };
+	constexpr int InstrRingSize = 64;
+	inline InstrEntry s_instrRing[InstrRingSize] = {};
+	inline unsigned s_instrHead = 0;   // next write slot
+	inline unsigned s_instrCount = 0;
+
+	__forceinline void RecordInstruction(uint32_t pc, uint16_t opcode)
+	{
+		s_instrRing[s_instrHead].pc = pc;
+		s_instrRing[s_instrHead].opcode = opcode;
+		s_instrHead = (s_instrHead + 1) & (InstrRingSize - 1);
+		if(s_instrCount < InstrRingSize) s_instrCount++;
+	}
 
 	// Records an NES-side PSP access (regAddr is the 5-bit PSP register, isWrite for
 	// NES writes vs reads).

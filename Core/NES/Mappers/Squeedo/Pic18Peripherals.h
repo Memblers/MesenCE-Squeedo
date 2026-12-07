@@ -41,11 +41,16 @@ private:
 	uint8_t _txShiftReg = 0;
 	int _txBitCount = 0;
 	int _txCycleCounter = 0;
-	uint8_t _rxShiftReg = 0;
+	// RX model = PIC18F4525 EUSART: a 2-deep FIFO (RCREG front + RSR behind it),
+	// fed by UartRxTick at one byte per byte-time (pacing = shift-register timing).
+	// _rxShiftReg is the RSR (-1 = empty); _rxInputQueue holds bytes the host
+	// bridge delivered that have not finished "shifting in" yet.
+	int _rxShiftReg = -1;
 	int _rxBitCount = 0;
-	int _rxCycleCounter = 0;
+	int _rxCycleCounter = 0;  // byte-time pacing accumulator for UartRxTick
+	uint32_t _uartBaudRate = 0;
 	bool _rxDataReady = false;
-	deque<uint8_t> _rxBuffer;
+	deque<uint8_t> _rxInputQueue;
 
 	// Callbacks to mapper
 	std::function<void(bool)> _irqCallback;
@@ -100,8 +105,10 @@ public:
 	uint8_t NesRead(uint8_t regAddr);
 	void NesWrite(uint8_t regAddr, uint8_t value);
 
-	// UART interface (for future MIDI/serial support)
+	// UART interface
+	void SetUartBaudRate(uint32_t baud) { _uartBaudRate = baud; }
 	void UartReceiveByte(uint8_t byte);
+	void UartRxTick(int cycles);
 	bool UartHasReceivedData() const { return _rxDataReady; }
 
 	// SFR read/write (called by PIC18Cpu)

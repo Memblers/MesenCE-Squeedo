@@ -6,9 +6,14 @@
 int SerialPortBridge::PollReceivedBytes(Pic18Peripherals* peripherals)
 {
 	if(!peripherals) return 0;
+	// Fast path: relaxed load, no lock. The flag is cleared under the lock before
+	// draining, so a byte enqueued by the RX thread during the drain always sets
+	// it again and is picked up by the next poll - nothing can be lost.
+	if(!_rxPending.load(std::memory_order_relaxed)) return 0;
 
 	int count = 0;
 	LockHandler lock = _rxLock.AcquireSafe();
+	_rxPending.store(false, std::memory_order_relaxed);
 	while(!_rxQueue.empty()) {
 		uint8_t byte = _rxQueue.front();
 		_rxQueue.pop_front();

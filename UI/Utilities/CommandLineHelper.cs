@@ -196,7 +196,7 @@ public class CommandLineHelper
 --mcp - Start the MCP server on launch (default port: 9100)
 --mcp-port=PORT - Set a custom port for the MCP server (1-65535)
 --recordMovie=""filename.mmo"" - Start recording a movie after the specified game is loaded.
---testRunner [lua script] [rom file] - Runs a Lua script in headless mode (use emu.exit(...) to stop execution)
+--testRunner [lua script] [rom file] - Runs a Lua script in headless mode (use emu.stop(...) to stop execution)
 ";
 
 		result["General"] = general;

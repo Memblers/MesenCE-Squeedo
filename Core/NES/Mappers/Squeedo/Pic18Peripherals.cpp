@@ -36,6 +36,8 @@ uint8_t Pic18Peripherals::GetTimer3PrescalerDiv()
 
 void Pic18Peripherals::ClockTimers(int cycles)
 {
+	UartRxTick(cycles);
+
 	uint8_t t0con = _state.Data[Pic18Sfr::T0CON & 0xFFF];
 	uint8_t t1con = _state.Data[Pic18Sfr::T1CON & 0xFFF];
 	uint8_t t3con = _state.Data[Pic18Sfr::T3CON & 0xFFF];
@@ -212,14 +214,52 @@ void Pic18Peripherals::NesWrite(uint8_t regAddr, uint8_t value)
 
 void Pic18Peripherals::UartReceiveByte(uint8_t byte)
 {
-	_rxBuffer.push_back(byte);
-	if(_rxBuffer.size() > 1) {
-		_state.Data[Pic18Sfr::RCSTA & 0xFFF] |= (1 << Pic18RcstaBits::OERR);  // Overrun
-	} else {
-		_state.Data[Pic18Sfr::RCREG & 0xFFF] = byte;
-		_state.Data[Pic18Sfr::PIR1 & 0xFFF] |= Pic18Pir1Bits::RCIF;
-		_state.InterruptPending = true;
-		_rxDataReady = true;
+	// Host-side arrival only. The byte is presented to the PIC one byte-time at a
+	// time by UartRxTick (shift-register timing), so bursts from the host thread
+	// can never arrive back-to-back inside a single instruction like the old
+	// instant-delivery model did.
+	_rxInputQueue.push_back(byte);
+}
+
+// Paced receive: advances the RX shift register at the configured baud rate,
+// mirroring how bytes actually complete on the wire. One byte-time = 10 bit
+// times at the PIC's FOSC/4 = 10 MHz instruction clock; the host port baud
+// (SerialBaudRate) must match the firmware's SPBRG setting, exactly as the two
+// must agree on real hardware. Called from ClockTimers (per-NES-cycle batches,
+// ~5.5 PIC cycles granularity - fine against an 868-cycle byte time at 115.2k).
+void Pic18Peripherals::UartRxTick(int cycles)
+{
+	if(_rxInputQueue.empty()) {
+		// Idle: nothing can complete, and boundaries don't matter until a byte
+		// arrives (it will complete within one byte time of its arrival).
+		_rxCycleCounter = 0;
+		return;
+	}
+	int byteTime = _uartBaudRate ? (int)(100000000u / _uartBaudRate) : 100;
+	_rxCycleCounter += cycles;
+	while(_rxCycleCounter >= byteTime) {
+		_rxCycleCounter -= byteTime;
+		if(_rxInputQueue.empty()) {
+			continue;
+		}
+		uint8_t byte = _rxInputQueue.front();
+		_rxInputQueue.pop_front();
+
+		if(!_rxDataReady) {
+			// RCREG free: byte completes straight into the FIFO front
+			_state.Data[Pic18Sfr::RCREG & 0xFFF] = byte;
+			_state.Data[Pic18Sfr::PIR1 & 0xFFF] |= Pic18Pir1Bits::RCIF;
+			_state.InterruptPending = true;
+			_rxDataReady = true;
+		} else if(_rxShiftReg < 0) {
+			// RCREG still holds an unread byte: park this one in the RSR
+			// (the PIC18 EUSART's second FIFO slot).
+			_rxShiftReg = byte;
+		} else {
+			// Both FIFO slots full (firmware is 2+ byte times behind): true
+			// overrun - the new byte is lost, the RSR contents are preserved.
+			_state.Data[Pic18Sfr::RCSTA & 0xFFF] |= (1 << Pic18RcstaBits::OERR);
+		}
 	}
 }
 // FSR-indirect registers (INDF/POSTINC/POSTDEC/PREINC/PLUSW) resolve through
@@ -268,21 +308,25 @@ uint8_t Pic18Peripherals::ReadSfr(uint16_t addr, bool peek)
 	case Pic18Sfr::TMR3H:
 		return peek ? _state.Data[Pic18Sfr::TMR3H & 0xFFF] : _state.TMR3ReadLatch;
 
-	// UART receive
+	// UART receive: reading RCREG pops the 2-deep FIFO (RCREG + RSR). If the RSR
+	// holds a completed byte it moves down immediately and RCIF stays set, which
+	// is how the PIC18F4525 EUSART FIFO behaves.
 	case Pic18Sfr::RCREG:
 		if(peek) {
 			return _state.Data[Pic18Sfr::RCREG & 0xFFF];
 		}
-		if(!_rxBuffer.empty()) {
-			_rxBuffer.pop_front();
-			if(_rxBuffer.empty()) {
+		{
+			uint8_t value = _state.Data[Pic18Sfr::RCREG & 0xFFF];
+			if(_rxShiftReg >= 0) {
+				_state.Data[Pic18Sfr::RCREG & 0xFFF] = (uint8_t)_rxShiftReg;
+				_rxShiftReg = -1;
+				_rxDataReady = true;
+			} else {
 				_state.Data[Pic18Sfr::PIR1 & 0xFFF] &= ~Pic18Pir1Bits::RCIF;
 				_rxDataReady = false;
-			} else {
-				_state.Data[Pic18Sfr::RCREG & 0xFFF] = _rxBuffer.front();
 			}
+			return value;
 		}
-		return _state.Data[Pic18Sfr::RCREG & 0xFFF];
 
 	// PORTD read in PSP mode returns the input buffer (data written by the NES)
 	// and clears IBF — this is the only way IBF gets cleared on real hardware
@@ -407,6 +451,21 @@ void Pic18Peripherals::WriteSfrInternal(uint16_t addr, uint8_t value, bool fromD
 		_txCycleCounter = 100;  // Simplified: complete after ~100 PIC cycles
 		if(_txCallback) {
 			_txCallback(value);  // Send byte to serial port bridge
+		}
+		return;
+
+	case Pic18Sfr::RCSTA:
+		_state.Data[Pic18Sfr::RCSTA & 0xFFF] = value;
+		if(!(value & (1 << Pic18RcstaBits::CREN))) {
+			// Clearing CREN resets the receiver (datasheet OERR recovery):
+			// OERR clears and the FIFO (RCREG + RSR + still-shifting bytes)
+			// is flushed.
+			_state.Data[Pic18Sfr::RCSTA & 0xFFF] &= ~(1 << Pic18RcstaBits::OERR);
+			_rxShiftReg = -1;
+			_rxInputQueue.clear();
+			_state.Data[Pic18Sfr::RCREG & 0xFFF] = 0;
+			_state.Data[Pic18Sfr::PIR1 & 0xFFF] &= ~Pic18Pir1Bits::RCIF;
+			_rxDataReady = false;
 		}
 		return;
 
@@ -606,13 +665,36 @@ uint8_t Pic18Peripherals::ReadIndirect(int index, uint16_t sfrAddr, IndirectOp o
 		return ReadSfr(target, true);
 	}
 	uint16_t target = AccessIndirect(index, sfrAddr, op, false);
+	if(target < Pic18Sfr::SfrBase) {
+		// GPR fast path: most indirect traffic walks plain RAM. Reading Data[]
+		// directly skips the recursive ReadSfr dispatch + recursion-guard pass
+		// and is exactly what ReadSfr's default case would return. (Read hooks
+		// fire once per Pic18Cpu::ReadData call on the outer SFR address, same
+		// as before — ReadSfr never raised read hooks for resolved targets.)
+		return _state.Data[target];
+	}
 	return ReadSfr(target, false);
 }
 
 void Pic18Peripherals::WriteIndirect(int index, uint16_t sfrAddr, IndirectOp op, uint8_t value, bool fromDebug)
 {
 	uint16_t target = AccessIndirect(index, sfrAddr, op, true);
-	WriteSfr(target, value, fromDebug);
+	if(target >= Pic18Sfr::SfrBase) {
+		WriteSfr(target, value, fromDebug);
+		return;
+	}
+	// GPR fast path: identical semantics to WriteSfr's default case — raise the
+	// write hook on the resolved target (Lua callbacks, frozen-address check),
+	// then store. Skips the recursive WriteSfr dispatch + recursion guard.
+	if(_emu && !Pic18Dbg::InWriteHook()) {
+		Pic18Dbg::InWriteHook() = true;
+		bool processWrite = _emu->ProcessMemoryWrite<CpuType::Pic18>(target, value, MemoryOperationType::Write);
+		Pic18Dbg::InWriteHook() = false;
+		if(!processWrite && !fromDebug) {
+			return;
+		}
+	}
+	_state.Data[target] = value;
 }
 
 void Pic18Peripherals::Serialize(Serializer& s)
@@ -627,5 +709,6 @@ void Pic18Peripherals::Serialize(Serializer& s)
 	SV(_tmr3PrescalerCounter);
 	SV(_txBusy);
 	SV(_txCycleCounter);
+	SV(_rxShiftReg);
 	SV(_rxDataReady);
 }

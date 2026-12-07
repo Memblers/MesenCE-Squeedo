@@ -34,6 +34,7 @@ private:
 	// PIC runs at 40MHz (10 MIPS), NES at ~1.789 MHz
 	// Ratio: ~5.59 PIC cycles per NES cycle
 	int _picCycleAccumulator = 0;
+	uint32_t _serialPollTimer = 0;  // serial status-log cadence (transient, not serialized)
 	static constexpr int PIC_CYCLE_NUM = 559;
 	static constexpr int PIC_CYCLE_DEN = 100;
 
@@ -143,6 +144,9 @@ protected:
 
 		// Start serial port bridge if enabled in config and Squeedo connection is desired
 		const NesConfig& cfg = _console->GetNesConfig();
+		// UART RX shift-register pacing runs at the port's baud rate (which must
+		// match the firmware's SPBRG setting, as on real hardware).
+		_picPeripherals->SetUartBaudRate(cfg.SerialBaudRate);
 		if(cfg.SerialPortEnabled && cfg.SerialBridgeSqueedo && cfg.SerialPortName[0] != '\0') {
 			// Reuse a healthy bridge across ROM reloads. Stopping/reopening the port
 			// on every load is what wedged reloads when the peer stopped draining:
@@ -287,15 +291,20 @@ protected:
 
 		// Accumulate PIC cycles: ~5.59 PIC cycles per NES cycle
 		_picCycleAccumulator += PIC_CYCLE_NUM;
+		int picCyclesExecuted = 0;
 		while(_picCycleAccumulator >= PIC_CYCLE_DEN) {
 			_picCycleAccumulator -= PIC_CYCLE_DEN;
 
-			_picPeripherals->ClockTimers(1);
 			_emu->ProcessInstruction<CpuType::Pic18>();
-			int picCycles = _picCpu->ExecuteInstruction();
-			if(picCycles > 1) {
-				_picPeripherals->ClockTimers(picCycles - 1);
-			}
+			picCyclesExecuted += _picCpu->ExecuteInstruction();
+		}
+
+		// Tick timers once per NES cycle with the batched cycle count instead of
+		// twice per PIC instruction (was ClockTimers(1) before + remainder after).
+		// Totals are exact — IncrementTimer0/TMR1/TMR3 all handle multi-tick adds —
+		// only the read/flag granularity coarsens to ~5.5 PIC cycles (<=0.6us).
+		if(picCyclesExecuted) {
+			_picPeripherals->ClockTimers(picCyclesExecuted);
 		}
 
 		// Check if PIC GPIO changed → apply banking
@@ -303,10 +312,18 @@ protected:
 			ApplyGpioBanking();
 		}
 
-		// Poll serial port bridge for received bytes
+		// Poll serial port bridge. RX drains every NES cycle but the idle poll is
+		// a single relaxed atomic load (see SerialPortBridge::PollReceivedBytes),
+		// so this is off the hot path without coarsening delivery: at 115.2k baud
+		// a byte completes every ~87us (~155 NES cycles) and batching polls
+		// coarser than that burst-delivers bytes faster than firmware can service
+		// RCIF. (Byte presentation to the PIC is additionally paced at baud by
+		// UartRxTick.) Status logging is latency-insensitive, keep it coarse.
 		if(_sSerialBridge && _sSerialBridge->IsRunning()) {
 			_sSerialBridge->PollReceivedBytes(_picPeripherals.get());
-			_sSerialBridge->PollStatusLog();
+			if((++_serialPollTimer & 0xFF) == 0) {
+				_sSerialBridge->PollStatusLog();
+			}
 		}
 	}
 

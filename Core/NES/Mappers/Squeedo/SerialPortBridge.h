@@ -29,6 +29,9 @@ private:
 	// RX queue: serial port → PIC18 (Squeedo UART)
 	deque<uint8_t> _rxQueue;
 	SimpleLock _rxLock;
+	// Set by the RX thread after enqueueing, checked (relaxed load) by the emu
+	// thread's per-cycle poll so idle polling costs one load instead of a lock.
+	std::atomic<bool> _rxPending = false;
 
 	// Adapter RX queue: serial port → NesSerialAdapter (separate from PIC queue)
 	deque<uint8_t> _adapterRxQueue;
@@ -96,6 +99,7 @@ private:
 						_adapterRxQueue.push_back(readBuf[i]);
 					}
 				}
+				_rxPending.store(true, std::memory_order_release);
 				_rxBytes.fetch_add(n, std::memory_order_relaxed);
 			} else {
 				// No data — yield briefly to avoid busy-spin

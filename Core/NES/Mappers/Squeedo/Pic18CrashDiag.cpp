@@ -7,15 +7,12 @@
 namespace Pic18CrashDiag
 {
 	// ---- Ring buffers in static storage (immune to heap corruption) ----
-	static constexpr int InstrRingSize = 64;
+	// The PIC instruction ring lives in Pic18CrashDiag.h (inline storage) so that
+	// RecordInstruction can inline into the interpreter hot path; the dump writer
+	// below reads those same variables. The PSP ring stays here.
 	static constexpr int PspRingSize = 48;
 
-	struct InstrEntry { uint32_t pc; uint16_t opcode; };
 	struct PspEntry { uint8_t reg; uint8_t value; uint8_t isWrite; };
-
-	static InstrEntry s_instrRing[InstrRingSize] = {};
-	static unsigned s_instrHead = 0;   // next write slot
-	static unsigned s_instrCount = 0;
 
 	static PspEntry s_pspRing[PspRingSize] = {};
 	static unsigned s_pspHead = 0;
@@ -34,14 +31,6 @@ namespace Pic18CrashDiag
 		if(n >= sizeof(s_dumpPath)) n = sizeof(s_dumpPath) - 1;
 		std::memcpy(s_dumpPath, path, n);
 		s_dumpPath[n] = 0;
-	}
-
-	void RecordInstruction(uint32_t pc, uint16_t opcode)
-	{
-		s_instrRing[s_instrHead].pc = pc;
-		s_instrRing[s_instrHead].opcode = opcode;
-		s_instrHead = (s_instrHead + 1) % InstrRingSize;
-		if(s_instrCount < InstrRingSize) s_instrCount++;
 	}
 
 	void RecordPspAccess(uint8_t regAddr, uint8_t value, bool isWrite)
